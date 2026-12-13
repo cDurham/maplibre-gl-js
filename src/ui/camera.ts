@@ -22,7 +22,7 @@ import {CameraMovementScheduler} from './camera_movement_scheduler.ts';
 import {subscribeToSlice, type MapStore} from '../store/map_state.ts';
 
 import type {MapEventType} from './events.ts';
-import type {Terrain} from '../render/terrain.ts';
+import type {DrawnTerrain} from '../render/drawn_terrain.ts';
 import type {CameraForBoundsOptions, CameraOptions, PointLike, TransformConstrainFunction} from '../camera/camera_types.ts';
 import type {CameraViewState} from '../store/camera_view_state.ts';
 import type {CameraMetrics, ProjectedCamera} from '../camera/projected_camera.ts';
@@ -250,7 +250,7 @@ export type CameraInitOptions = {
     zoomSnap: number;
     renderWorldCopies: boolean;
     centerClampedToGround: boolean;
-    terrain: Terrain;
+    terrain: DrawnTerrain;
     transformConstrain: TransformConstrainFunction;
     /** The map's render loop, on which the camera runs each frame of an animation. */
     renderLoop: RenderLoop;
@@ -266,7 +266,7 @@ type RenderedFrom = {
     terrainRevision: number;
     centerElevation: CenterElevationRule;
     context: CameraContext;
-    terrain: Terrain;
+    terrain: DrawnTerrain;
     centerClampedToGround: boolean;
     rendered: CameraViewState;
 };
@@ -326,10 +326,10 @@ export class Camera extends Evented<MapEventType> {
 
     /**
      * @internal
-     * Copy of the map's `terrain` (which the `Map` owns).
+     * Copy of the map's `drawnTerrain` (which the `Map` owns).
      * The camera reads terrain for elevation handling but does not own it.
      */
-    terrain: Terrain;
+    terrain: DrawnTerrain;
 
     /** Runs `easeTo`, `flyTo` and `jumpTo` and fires their movement events. */
     private readonly _scheduler: CameraMovementScheduler;
@@ -468,7 +468,7 @@ export class Camera extends Evented<MapEventType> {
      * with it. A hold puts the center back at the 0 a new terrain gives it where that terrain has no DEM data under the
      * center yet, and waits for it.
      */
-    setTerrain(terrain: Terrain): void {
+    setTerrain(terrain: DrawnTerrain): void {
         this.terrain = terrain;
         this._batch(() => {
             const hold = this._state.centerElevation;

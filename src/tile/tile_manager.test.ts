@@ -1,5 +1,6 @@
 import {afterEach, beforeEach, describe, expect, test, vi} from 'vitest';
 import {TileManager} from './tile_manager.ts';
+import {LayerTileStrategy, TerrainTileStrategy} from './tile_strategy.ts';
 import {addSourceType, type Source} from '../source/source.ts';
 import {FadingDirections, FadingRoles, Tile, type TileState} from './tile.ts';
 import {CanonicalTileID, OverscaledTileID} from './tile_id.ts';
@@ -8,7 +9,7 @@ import Point from '@mapbox/point-geometry';
 import {ErrorEvent, Event, Evented} from '../util/evented.ts';
 import {TileBounds} from './tile_bounds.ts';
 import {mercatorWorldCoordinateHelper} from '../geo/mercator_coordinate.ts';
-import {beforeMapTest, createMap as globalCreateMap, createPolarStereographicCrs, createTestCamera, sleep, waitForEvent} from '../util/test/util.ts';
+import {beforeMapTest, createMap as globalCreateMap, createPolarStereographicCrs, createRasterDEMTileManager, createTestCamera, sleep, waitForEvent} from '../util/test/util.ts';
 import {now, restoreNow, setNow} from '../util/time_control.ts';
 import {createCameraContext} from '../camera/camera_context.ts';
 import {createCameraViewState} from '../store/camera_view_state.ts';
@@ -114,6 +115,7 @@ function createTileManager(options?: SourceMockOptions, used?: boolean) {
         ...options,
     };
     const sc = new TileManager('id', specification as unknown as SourceSpecification, {} as Dispatcher);
+    sc.addStrategy(new LayerTileStrategy(sc.getSource()));
     sc.used = typeof used === 'boolean' ? used : true;
     return sc;
 }
@@ -1407,7 +1409,7 @@ describe('TileManager._updateRetainedTiles', () => {
 
             //see covering tile logic in tile_manager.update
             const idealTileIDs = coveringTiles(projectCamera(view, context), context.worldCoordinateHelper, {
-                tileSize: tileManager.usedForTerrain ? tileManager.tileSize : tileManager._source.tileSize,
+                tileSize: tileManager._source.tileSize,
                 minzoom: tileManager._source.minzoom,
                 maxzoom: tileManager._source.maxzoom,
                 roundZoom: tileManager._source.roundZoom,
@@ -2574,18 +2576,14 @@ describe('tile manager loaded', () => {
         expect(tileManager.loaded()).toBeTruthy();
     });
 
-    test('TileManager.loaded (unusedForTerrain)', async () => {
+    test('TileManager.loaded (unused, has a strategy that keeps tiles before an update)', async () => {
         const tileManager = createTileManager(undefined, false);
-        tileManager._source.loadTile = async (tile) => {
-            tile.state = 'errored';
-            throw new Error('Error');
-        };
-        tileManager.usedForTerrain = false;
+        tileManager.addStrategy({drawn: false, getTileIDs: () => [new OverscaledTileID(0, 0, 0, 0, 0)]});
 
         const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
         tileManager.onAdd(undefined);
         await dataPromise;
-        expect(tileManager.loaded()).toBeTruthy();
+        expect(tileManager.loaded()).toBeFalsy();
     });
 
     test('TileManager.loaded (not loaded when no update)', async () => {
@@ -2877,17 +2875,15 @@ describe('TileManager.onRemove', () => {
     });
 });
 
-describe('TileManager.usedForTerrain', () => {
-    test('loads covering tiles with usedForTerrain with source zoom 0-14', async () => {
+describe('TileManager.addStrategy', () => {
+    test('loads the tiles of a terrain strategy with source zoom 0-14', async () => {
         const context = createCameraContext();
         let view = createCameraViewState();
         view = resize(view, context, 511, 511);
         view = setZoom(view, context, 10);
 
-        const tileManager = createTileManager({});
-        tileManager.usedForTerrain = true;
-        tileManager.tileSize = 1024;
-        expect(tileManager.usedForTerrain).toBeTruthy();
+        const tileManager = createTileManager({}, false);
+        tileManager.addStrategy(new TerrainTileStrategy(tileManager.getSource()));
         const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
         tileManager.onAdd(undefined);
         await dataPromise;
@@ -2897,15 +2893,14 @@ describe('TileManager.usedForTerrain', () => {
         );
     });
 
-    test('loads covering tiles with usedForTerrain with source zoom 8-14', async () => {
+    test('loads the tiles of a terrain strategy with source zoom 8-14', async () => {
         const context = createCameraContext();
         let view = createCameraViewState();
         view = resize(view, context, 511, 511);
         view = setZoom(view, context, 10);
 
-        const tileManager = createTileManager({minzoom: 8, maxzoom: 14});
-        tileManager.usedForTerrain = true;
-        tileManager.tileSize = 1024;
+        const tileManager = createTileManager({minzoom: 8, maxzoom: 14}, false);
+        tileManager.addStrategy(new TerrainTileStrategy(tileManager.getSource()));
         const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
         tileManager.onAdd(undefined);
         await dataPromise;
@@ -2915,15 +2910,14 @@ describe('TileManager.usedForTerrain', () => {
         );
     });
 
-    test('loads covering tiles with usedForTerrain with source zoom 0-4', async () => {
+    test('loads the tiles of a terrain strategy with source zoom 0-4', async () => {
         const context = createCameraContext();
         let view = createCameraViewState();
         view = resize(view, context, 511, 511);
         view = setZoom(view, context, 10);
 
-        const tileManager = createTileManager({minzoom: 0, maxzoom: 4});
-        tileManager.usedForTerrain = true;
-        tileManager.tileSize = 1024;
+        const tileManager = createTileManager({minzoom: 0, maxzoom: 4}, false);
+        tileManager.addStrategy(new TerrainTileStrategy(tileManager.getSource()));
         const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
         tileManager.onAdd(undefined);
         await dataPromise;
@@ -2933,15 +2927,14 @@ describe('TileManager.usedForTerrain', () => {
         );
     });
 
-    test('loads covering tiles with usedForTerrain with source zoom 4-4', async () => {
+    test('loads the tiles of a terrain strategy with source zoom 4-4', async () => {
         const context = createCameraContext();
         let view = createCameraViewState();
         view = resize(view, context, 511, 511);
         view = setZoom(view, context, 10);
 
-        const tileManager = createTileManager({minzoom: 4, maxzoom: 4});
-        tileManager.usedForTerrain = true;
-        tileManager.tileSize = 1024;
+        const tileManager = createTileManager({minzoom: 4, maxzoom: 4}, false);
+        tileManager.addStrategy(new TerrainTileStrategy(tileManager.getSource()));
         const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
         tileManager.onAdd(undefined);
         await dataPromise;
@@ -2949,6 +2942,88 @@ describe('TileManager.usedForTerrain', () => {
         expect(tileManager._inViewTiles.getAllIds()).toEqual(['3s44', '3r44', '3c44', '3b44']);
     });
 
+    test('keeps a tile that only a strategy whose tiles are not drawn picks out of the tiles the layers draw', async () => {
+        const context = createCameraContext();
+        let view = createCameraViewState();
+        view = resize(view, context, 511, 511);
+        view = setZoom(view, context, 0);
+        const layerTileID = new OverscaledTileID(0, 0, 0, 0, 0);
+        const keptTileID = new OverscaledTileID(1, 0, 1, 0, 0);
+
+        const tileManager = createTileManager({});
+        tileManager._source.loadTile = async (tile) => {
+            tile.state = 'loaded';
+        };
+        const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
+        tileManager.onAdd(undefined);
+        await dataPromise;
+        tileManager.addStrategy({drawn: false, getTileIDs: () => [layerTileID, keptTileID]});
+        tileManager.update(projectCamera(view, context), context.worldCoordinateHelper);
+
+        expect(tileManager.getIds()).toEqual([layerTileID.key, keptTileID.key]);
+        expect(tileManager.getVisibleCoordinates().map(tileID => tileID.key)).toEqual([layerTileID.key]);
+    });
+
+    test('removes the tiles of a strategy once it is removed', async () => {
+        const context = createCameraContext();
+        let view = createCameraViewState();
+        view = resize(view, context, 511, 511);
+        view = setZoom(view, context, 10);
+        const strategy = {drawn: false, getTileIDs: () => [new OverscaledTileID(8, 0, 8, 128, 128)]};
+
+        const tileManager = createTileManager({}, false);
+        const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
+        tileManager.onAdd(undefined);
+        await dataPromise;
+        tileManager.addStrategy(strategy);
+        tileManager.update(projectCamera(view, context), context.worldCoordinateHelper);
+        tileManager.removeStrategy(strategy);
+        tileManager.update(projectCamera(view, context), context.worldCoordinateHelper);
+
+        expect(tileManager.getIds()).toEqual([]);
+        expect(tileManager.isNeeded()).toBe(false);
+    });
+
+    test('skips a strategy whose tiles are drawn while no layer uses the source', async () => {
+        const context = createCameraContext();
+        let view = createCameraViewState();
+        view = resize(view, context, 511, 511);
+        view = setZoom(view, context, 0);
+        const getTileIDs = vi.fn().mockReturnValue([new OverscaledTileID(0, 0, 0, 0, 0)]);
+
+        const tileManager = createTileManager({}, false);
+        const dataPromise = waitForEvent(tileManager, 'data', e => e.sourceDataType === 'metadata');
+        tileManager.onAdd(undefined);
+        await dataPromise;
+        tileManager.addStrategy({drawn: true, getTileIDs});
+        tileManager.update(projectCamera(view, context), context.worldCoordinateHelper);
+
+        expect(getTileIDs).not.toHaveBeenCalled();
+        expect(tileManager.getIds()).toEqual([]);
+    });
+});
+
+describe('TileManager.findTile', () => {
+    test('finds a tile that is in view', () => {
+        const tileManager = createRasterDEMTileManager();
+        const tileID = new OverscaledTileID(5, 0, 5, 17, 11);
+        const tile = new Tile(tileID, 256);
+        tileManager._inViewTiles.setTile(tileID.key, tile);
+
+        expect(tileManager.findTile(tileID)).toBe(tile);
+        expect(tileManager.findTile(tileID.children(12)[0])).toBeFalsy();
+    });
+
+    test('finds a tile in the out of view cache when it is not in view', () => {
+        const tileManager = createRasterDEMTileManager();
+        const tileID = new OverscaledTileID(5, 0, 5, 0, 0);
+        const tile = new Tile(tileID, 256);
+        tileManager._outOfViewCache.setMaxSize(1);
+        tileManager._outOfViewCache.add(tileID, tile);
+
+        expect(tileManager.getTile(tileID)).toBeUndefined();
+        expect(tileManager.findTile(tileID)).toBe(tile);
+    });
 });
 
 describe('TileManager::refreshTiles', () => {

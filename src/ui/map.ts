@@ -18,7 +18,7 @@ import {HandlerManager} from './handler_manager.ts';
 import {MapEventFactory} from './map_event_factory.ts';
 import {createMapHandlers} from './handler/create_map_handlers.ts';
 import {Camera, type CameraUpdateTransformFunction, type FitBoundsOptions, type EaseToOptions, type FlyToOptions, type JumpToOptions, type AnimationOptions, type AnchoredCameraOptions} from './camera.ts';
-import {createMapStore, subscribeToSlice, type MapStore} from '../store/map_state.ts';
+import {createMapStore, setTerrainOptions, subscribeToSlice, type MapStore} from '../store/map_state.ts';
 import {LngLat} from '../geo/lng_lat.ts';
 import {LngLatBounds} from '../geo/lng_lat_bounds.ts';
 import Point from '@mapbox/point-geometry';
@@ -30,7 +30,10 @@ import {type MapEventType, type MapLayerEventType, MapSourceDataEvent, MapStyleD
 import {TaskQueue} from '../util/task_queue.ts';
 import {throttle} from '../util/throttle.ts';
 import {Terrain} from '../render/terrain.ts';
+import {DrawnTerrain} from '../render/drawn_terrain.ts';
 import {RenderToTexture} from '../webgl/render_to_texture.ts';
+import {getTerrainTileIDs} from '../tile/tile_strategy.ts';
+import {TerrainSurface} from '../webgl/terrain_surface.ts';
 import {config} from '../util/config.ts';
 import {defaultLocale} from './default_locale.ts';
 import {isAbortError} from '../util/abort_error.ts';
@@ -615,6 +618,11 @@ const defaultOptions: Readonly<Partial<MapOptions>> = {
  */
 export class Map extends Evented<MapEventType> {
     terrain: Terrain;
+    /**
+     * @internal
+     * The map's terrain as drawn, see {@link DrawnTerrain}.
+     */
+    drawnTerrain: DrawnTerrain;
     style: Style;
     painter: Painter;
     _camera: Camera;
@@ -676,6 +684,11 @@ export class Map extends Evented<MapEventType> {
     _maxCanvasSize: [number, number];
     _clampedPixelRatio: number;
     _terrainDataCallback: (e: MapStyleDataEvent | MapSourceDataEvent) => void;
+    /**
+     * The map's subscription to the terrain in its store, made after the style's, so that the style keeps the terrain's
+     * tiles on the new source by the time the map fires `terrain`.
+     */
+    private _terrainOptionsSubscription: Subscription;
     _missingStyleImageResolver: MissingStyleImageResolver | null = null;
     /** @internal */
     _zoomLevelsToOverscale: number | undefined;
@@ -799,7 +812,7 @@ export class Map extends Evented<MapEventType> {
             zoomSnap: resolvedOptions.zoomSnap,
             renderWorldCopies: resolvedOptions.renderWorldCopies,
             centerClampedToGround: resolvedOptions.centerClampedToGround,
-            terrain: this.terrain,
+            terrain: this.drawnTerrain,
             transformConstrain: resolvedOptions.transformConstrain,
             renderLoop,
             transformCameraUpdate: resolvedOptions.transformCameraUpdate,
@@ -849,10 +862,7 @@ export class Map extends Evented<MapEventType> {
         this.on('move', () => this._update(false));
         this.on('moveend', () => this._update(false));
         this.on('zoom', () => this._update(true));
-        this.on('terrain', () => {
-            this.painter.markTerrainDepthDirty();
-            this._update(true);
-        });
+        this.on('terrain', () => this._update(true));
         this.once('idle', () => this._idleTriggered = true);
 
         this._eventFactory = new MapEventFactory(this);
@@ -1593,10 +1603,10 @@ export class Map extends Evented<MapEventType> {
      * @returns elevation in meters
      */
     queryTerrainElevation(lngLatLike: LngLatLike): number | null {
-        if (!this.terrain) {
+        if (!this.drawnTerrain) {
             return null;
         }
-        return this.terrain.getElevationForLngLat(LngLat.convert(lngLatLike), this._camera.projectedCamera.tileZoom);
+        return this.drawnTerrain.getElevationForLngLat(LngLat.convert(lngLatLike), this._camera.projectedCamera.tileZoom);
     }
     /**
      * Returns the value of `centerClampedToGround`.
@@ -1629,8 +1639,8 @@ export class Map extends Evented<MapEventType> {
      * ```
      */
     calculateCameraOptionsFromTo(from: LngLat, altitudeFrom: number, to: LngLat, altitudeTo?: number): CameraOptions {
-        if (altitudeTo == null && this.terrain) {
-            altitudeTo = this.terrain.getElevationForLngLat(to, this._camera.projectedCamera.tileZoom);
+        if (altitudeTo == null && this.drawnTerrain) {
+            altitudeTo = this.drawnTerrain.getElevationForLngLat(to, this._camera.projectedCamera.tileZoom);
         }
         return getCameraSolver(this._camera.context).calculateCameraOptionsFromTo(this._camera.renderedState, this._camera.context, from, altitudeFrom, to, altitudeTo ?? 0);
     }
@@ -2155,7 +2165,7 @@ export class Map extends Evented<MapEventType> {
      */
     project(lnglat: LngLatLike): Point {
         const projectedCamera = this._camera.projectedCamera;
-        return getCameraMath(projectedCamera).locationToScreenPoint(projectedCamera, this._camera.context.worldCoordinateHelper, LngLat.convert(lnglat), this.style && this.terrain);
+        return getCameraMath(projectedCamera).locationToScreenPoint(projectedCamera, this._camera.context.worldCoordinateHelper, LngLat.convert(lnglat), this.style && this.drawnTerrain);
     }
 
     /**
@@ -2868,6 +2878,8 @@ export class Map extends Evented<MapEventType> {
             return this;
         } else {
             this.style = new Style(this, this._store, options || {});
+            this._terrainOptionsSubscription?.unsubscribe();
+            this._terrainOptionsSubscription = subscribeToSlice(this._store, (state) => state.terrain.optionsRevision, () => this._applyTerrainOptions(this._store.getState().terrain.options));
         }
 
         this.style.setEventedParent(this, {style: this.style});
@@ -3064,6 +3076,16 @@ export class Map extends Evented<MapEventType> {
             return this;
         }
 
+        if (options && !this.style.tileManagers[options.source]) throw new Error(`cannot load terrain, because there exists no source with ID: ${options.source}`);
+        setTerrainOptions(this._store, options);
+        return this;
+    }
+
+    /**
+     * Builds the terrain the map's store holds, or removes the map's terrain when it holds none, see
+     * {@link TerrainState.options}.
+     */
+    private _applyTerrainOptions = (options: TerrainSpecification | null): void => {
         // clear event handlers
         if (this._terrainDataCallback) this.style.off('data', this._terrainDataCallback);
 
@@ -3073,8 +3095,8 @@ export class Map extends Evented<MapEventType> {
                 this.terrain.destroy();
             }
             this.terrain = null;
-            this.painter.renderToTexture = null;
-            this.painter.destroyRTTResources();
+            this.drawnTerrain = null;
+            this._setTerrainRenderers(null);
             this._camera.setTerrain(null);
         } else {
             // add terrain
@@ -3082,34 +3104,37 @@ export class Map extends Evented<MapEventType> {
             if (!tileManager) throw new Error(`cannot load terrain, because there exists no source with ID: ${options.source}`);
             // Update terrain tiles when adding new terrain
             if (this.terrain === null) tileManager.reload();
-            // Warn once if user is using the same source for hillshade/color-relief and terrain
-            for (const index in this.style._layers) {
-                const thisLayer = this.style._layers[index];
-                if (thisLayer.type === 'hillshade' && thisLayer.source === options.source) {
-                    warnOnce('You are using the same source for a hillshade layer and for 3D terrain. Please consider using two separate sources to improve rendering quality.');
-                }
-                if (thisLayer.type === 'color-relief' && thisLayer.source === options.source) {
-                    warnOnce('You are using the same source for a color-relief layer and for 3D terrain. Please consider using two separate sources to improve rendering quality.');
-                }
-            }
             if (this.terrain) {
                 this.terrain.destroy();
             }
-            this.terrain = new Terrain(this.painter, tileManager, options, this._store, this._terrainSkirtLength, () => this._camera.context.worldCoordinateHelper);
-            this.painter.renderToTexture = new RenderToTexture(this.painter, this.terrain);
-            this._camera.setTerrain(this.terrain);
+            this.terrain = new Terrain(tileManager, options, this._store, () => this._camera.context.worldCoordinateHelper);
+            this.drawnTerrain = new DrawnTerrain(this.terrain, () => this._camera.context.worldCoordinateHelper);
+            this.terrain._drawnTerrain = this.drawnTerrain;
+            this._setTerrainRenderers(this.terrain);
+            this._camera.setTerrain(this.drawnTerrain);
             this._terrainDataCallback = e => this._handleTerrainDataEvent(e, options.source);
             this.style.on('data', this._terrainDataCallback);
         }
 
         this.style.triggerSymbolPlacement();
         this.fire(new MapTerrainEvent({terrain: options}));
-        return this;
+    };
+
+    /**
+     * Replaces what the painter draws the terrain with, freeing the GPU resources of the terrain drawn before.
+     */
+    private _setTerrainRenderers(terrain: Terrain | null): void {
+        const painter = this.painter;
+        painter.renderToTexture?.destroy();
+        painter.terrainSurface?.destroy();
+        painter.renderToTexture = terrain ? new RenderToTexture(painter, terrain.tileSize) : null;
+        painter.terrainSurface = terrain ? new TerrainSurface(painter, terrain, this._store, this._terrainSkirtLength) : null;
+        if (terrain) terrain._surface = painter.terrainSurface;
     }
 
     private _handleTerrainDataEvent(event: MapStyleDataEvent | MapSourceDataEvent, terrainSourceId: string): void {
         if (event.dataType === 'style') {
-            this.terrain.tileManager.releaseAllRTT();
+            this.painter.renderToTexture.release();
             return;
         }
 
@@ -3119,10 +3144,10 @@ export class Map extends Evented<MapEventType> {
 
         if (!event.tile) return;
         if (event.source?.type === 'image') {
-            this.terrain.tileManager.releaseAllRTT();
+            this.painter.renderToTexture.release();
             return;
         }
-        this.terrain.tileManager.releaseRTT(event.tile.tileID);
+        this.painter.renderToTexture.release(event.tile.tileID);
     }
 
     /**
@@ -3134,7 +3159,7 @@ export class Map extends Evented<MapEventType> {
      * ```
      */
     getTerrain(): TerrainSpecification | null {
-        return this.terrain?.options ?? null;
+        return this._store.getState().terrain.options;
     }
 
     /**
@@ -4323,7 +4348,7 @@ export class Map extends Evented<MapEventType> {
             throw new GPUInitializationError(attributes, creationEvent);
         }
 
-        this.painter = new Painter(gl, this._store);
+        this.painter = new Painter(gl);
     }
 
     /**
@@ -4579,14 +4604,9 @@ export class Map extends Evented<MapEventType> {
             this.style._updateSources(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper);
         }
 
-        // update terrain stuff
-        if (this.terrain) {
-            const renderableTilesChanged = this.terrain.tileManager.update(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, this.terrain);
-            // The cached samplers and coverage index are only valid for the tile set they were built from.
-            if (renderableTilesChanged) {
-                this.terrain.resetElevationCache();
-            }
-        }
+        const terrainTileIDs = this.terrain ? getTerrainTileIDs(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, this.terrain.tileSize, this.terrain) : [];
+        // The cached samplers and coverage index are only valid for the tile set they were built from.
+        if (this.drawnTerrain?.setTileIDs(terrainTileIDs)) this.terrain.resetElevationCache();
         this._camera.followTerrain();
 
         this._placementDirty = this.style?._updatePlacement(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, this.showCollisionBoxes, fadeDuration, this._crossSourceCollisions, globeRenderingChanged);
@@ -4596,6 +4616,7 @@ export class Map extends Evented<MapEventType> {
 
         // Actually draw
         this.painter.render(this.style, this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, {
+            terrainTileIDs,
             showTileBoundaries: this.showTileBoundaries,
             showOverdrawInspector: this._showOverdrawInspector,
             rotating: this.isRotating(),

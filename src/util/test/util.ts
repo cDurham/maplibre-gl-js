@@ -12,6 +12,7 @@ import {CRSWorldCoordinateHelper, identityCrs, type CRS} from '../../geo/project
 import {RequestManager} from '../request_manager.ts';
 import {getGlobalWorkerPool} from '../global_worker_pool.ts';
 import {Terrain} from '../../render/terrain.ts';
+import {DrawnTerrain} from '../../render/drawn_terrain.ts';
 import {createMapStore} from '../../store/map_state.ts';
 import {Painter} from '../../render/painter.ts';
 import {TileManager} from '../../tile/tile_manager.ts';
@@ -274,19 +275,23 @@ export function expectToBeCloseToArray(actual: number[], expected: number[], pre
 export function createTerrain(): Terrain {
     return {
         exaggeration: 1,
-        getCoverageIndex: () => null,
         getElevationForLngLatZoom: () => 1000,
+        getMinTileElevationForLngLatZoom: () => 0,
+        getMinMaxElevation: () => ({minElevation: null, maxElevation: null}),
+        tileSize: 512,
+        resetElevationCache: () => {}
+    } as any as Terrain;
+}
+
+export function createDrawnTerrain(): DrawnTerrain {
+    return {
+        exaggeration: 1,
+        getCoverageIndex: () => null,
         getElevationForLngLat: () => 1000,
         getElevationAndDEMStateForLngLat: () => ({elevation: 1000, demState: 'loaded'}),
         getMinTileElevationForLngLatZoom: () => 0,
-        resetElevationCache: () => {},
-        getFramebuffer: () => ({}),
-        tileManager: {
-            update: () => {},
-            getRenderableTiles: () => [],
-            anyTilesAfterTime: () => false
-        }
-    } as any as Terrain;
+        setTileIDs: () => false
+    } as any as DrawnTerrain;
 }
 
 export function createFramebuffer(): Framebuffer {
@@ -347,7 +352,7 @@ export function createDEM(heightFn: (x: number, y: number) => number, dim: numbe
 
 /** A painter over a null GL context. */
 export function createPainter(): Painter {
-    return new Painter(createNullGL(), createMapStore());
+    return new Painter(createNullGL());
 }
 
 /** A tile manager over a raster-dem source that never loads, for terrain built in tests. */
@@ -375,11 +380,16 @@ export function createCoverageIndex(height: (lng: number, lat: number) => number
     };
 }
 
-export function createDEMTerrain(tileIDs: OverscaledTileID[], dem: DEMData | null, exaggeration: number = 1): Terrain {
-    const terrain = new Terrain(createPainter(), createRasterDEMTileManager(), {source: 'dem', exaggeration}, createMapStore());
-    terrain.tileManager.getRenderableTiles = () => tileIDs.map(tileID => ({tileID}) as Tile);
-    terrain.tileManager.getSourceTile = (tileID) => (dem ? {tileID, dem} as Tile : undefined);
-    return terrain;
+/**
+ * A terrain that draws `tileIDs`, each of which reads `dem`, or the raster-dem tile that `dem` gives for it.
+ */
+export function createDEMTerrain(tileIDs: OverscaledTileID[], dem: DEMData | null | ((tileID: OverscaledTileID) => Tile | undefined), exaggeration: number = 1): DrawnTerrain {
+    const tileManager = createRasterDEMTileManager();
+    const terrain = new Terrain(tileManager, {source: 'dem', exaggeration}, createMapStore());
+    terrain.getDEMTile = typeof dem === 'function' ? dem : (tileID) => (dem ? {tileID, dem} as Tile : undefined);
+    const drawnTerrain = new DrawnTerrain(terrain);
+    drawnTerrain.setTileIDs(tileIDs);
+    return drawnTerrain;
 }
 
 const fakeImages = {
@@ -587,6 +597,7 @@ export function createPolarStereographicCrs(): CRS {
  */
 export function createFrameRenderData(): FrameRenderData {
     return {
+        terrainTileIDs: [],
         showOverdrawInspector: false,
         showTileBoundaries: false,
         showPadding: false,

@@ -6,10 +6,9 @@ import {TileCache} from './tile_cache.ts';
 import {MercatorCoordinate} from '../geo/mercator_coordinate.ts';
 import {EXTENT} from '../data/extent.ts';
 import {now} from '../util/time_control.ts';
-import {OverscaledTileID} from './tile_id.ts';
 import {SourceFeatureState} from '../source/source_state.ts';
 import {config} from '../util/config.ts';
-import {coveringTiles, coveringZoomLevel} from '../geo/projection/covering_tiles.ts';
+import {coveringZoomLevel} from '../geo/projection/covering_tiles.ts';
 import {getCoveringTilesDetailsProvider} from '../geo/projection/covering_tiles_details_provider_factory.ts';
 import {Bounds} from '../geo/bounds.ts';
 import {EXTENT_BOUNDS} from '../data/extent_bounds.ts';
@@ -21,14 +20,17 @@ import {MapSourceDataEvent, type SourceEventType} from '../ui/events.ts';
 import {getCameraMath} from '../camera/camera_math_factory.ts';
 
 import type Point from '@mapbox/point-geometry';
+import type {TileStrategy, TileView} from './tile_strategy.ts';
 import type {Context} from '../webgl/context.ts';
 import type {Source} from '../source/source.ts';
+import type {OverscaledTileID} from './tile_id.ts';
 import type {Map} from '../ui/map.ts';
 import type {Style} from '../style/style.ts';
 import type {Dispatcher} from '../util/dispatcher.ts';
 import type {TileState} from './tile.ts';
 import type {FeatureState, ICanonicalTileID, SourceSpecification} from '@maplibre/maplibre-gl-style-spec';
 import type {Terrain} from '../render/terrain.ts';
+import type {DrawnTerrain} from '../render/drawn_terrain.ts';
 import type {CanvasSourceSpecification} from '../source/canvas_source.ts';
 import type {LoadTileResult} from '../source/vector_tile_source.ts';
 import type {SymbolStyleLayer} from '../style/style_layer/symbol_style_layer.ts';
@@ -105,9 +107,11 @@ export class TileManager extends Evented<SourceEventType> {
     /** The world mapping {@link TileManager.projectedCamera} was projected with. */
     worldCoordinateHelper: WorldCoordinateHelper;
     terrain: Terrain;
+    /** Whether a layer that is not hidden draws the source's tiles, which the style sets on each of its updates. */
     used: boolean;
-    usedForTerrain: boolean;
-    tileSize: number;
+    _strategies: TileStrategy[] = [];
+    /** The tiles in view that are kept for a strategy whose tiles are not drawn, and that no drawn tile needs. */
+    _keptOnlyIds: Set<string> = new Set();
     _state: SourceFeatureState;
     _didEmitContent: boolean;
     _updated: boolean;
@@ -175,7 +179,7 @@ export class TileManager extends Evented<SourceEventType> {
         if (this._sourceErrored) { return true; }
         if (!this._sourceLoaded) { return false; }
         if (!this._source.loaded()) { return false; }
-        if ((this.used !== undefined || this.usedForTerrain !== undefined) && !this.used && !this.usedForTerrain) { return true; }
+        if (this.used !== undefined && !this.isNeeded()) { return true; }
         // do not consider as loaded if the update hasn't been called yet (we do not know if we will have any tiles to fetch)
         if (!this._updated) { return false; }
 
@@ -361,6 +365,13 @@ export class TileManager extends Evented<SourceEventType> {
      */
     getTileByID(id: string): Tile | undefined {
         return this._inViewTiles.getTileById(id);
+    }
+
+    /**
+     * Finds a tile that is in view or in the out of view cache.
+     */
+    findTile(tileID: OverscaledTileID): Tile | undefined {
+        return this.getTileByID(tileID.key) ?? this._outOfViewCache.getByKey(tileID.key);
     }
 
     /**
@@ -575,38 +586,16 @@ export class TileManager extends Evented<SourceEventType> {
             this.handleWrapJump(this.projectedCamera.center.lng);
         }
 
-        let idealTileIDs: OverscaledTileID[];
-
-        if (!this.used && !this.usedForTerrain) {
-            idealTileIDs = [];
-        } else if (this._source.tileID) { // image source
-            idealTileIDs = getCameraMath(projectedCamera).getVisibleUnwrappedCoordinates(projectedCamera, worldCoordinateHelper, this._source.tileID)
-                .map((unwrapped) => new OverscaledTileID(unwrapped.canonical.z, unwrapped.wrap, unwrapped.canonical.z, unwrapped.canonical.x, unwrapped.canonical.y));
-        } else {
-            idealTileIDs = coveringTiles(projectedCamera, worldCoordinateHelper, {
-                tileSize: this.usedForTerrain ? this.tileSize : this._source.tileSize,
-                minzoom: this._source.minzoom,
-                maxzoom: this._source.type === 'vector' && this.map._zoomLevelsToOverscale !== undefined
-                    ? Math.max(this._source.maxzoom, projectedCamera.maxZoom - this.map._zoomLevelsToOverscale)
-                    : this._source.maxzoom,
-                roundZoom: this.usedForTerrain ? false : this._source.roundZoom,
-                reparseOverscaled: this._source.reparseOverscaled,
-                terrain,
-                calculateTileZoom: this._source.calculateTileZoom,
-                maxContentElevation: this._updateMaxContentElevation(),
-            });
-
-            if (this._source.hasTile) { // tile should be in bounds
-                idealTileIDs = idealTileIDs.filter((coord) => this._source.hasTile(coord));
-            }
+        const view: TileView = {projectedCamera, worldCoordinateHelper, terrain, maxContentElevation: this.used ? this._updateMaxContentElevation() : 0};
+        const idealTileIDs: OverscaledTileID[] = [];
+        const keptTileIDs: OverscaledTileID[] = [];
+        for (const strategy of this._strategies) {
+            if (strategy.drawn && !this.used) continue;
+            const tileIDs = strategy.drawn ? idealTileIDs : keptTileIDs;
+            for (const tileID of strategy.getTileIDs(view)) tileIDs.push(tileID);
         }
 
-        // When tilemanager is used for terrain also load parent tiles for complete rendering of 3d terrain levels
-        if (this.usedForTerrain) {
-            idealTileIDs = this._addTerrainIdealTiles(idealTileIDs);
-        }
-
-        const noPendingDataEmissions = idealTileIDs.length === 0 && !this._updated && this._didEmitContent;
+        const noPendingDataEmissions = idealTileIDs.length === 0 && keptTileIDs.length === 0 && !this._updated && this._didEmitContent;
         this._updated = true;
         // if we won't have any tiles to fetch and content is already emitted
         // there will be no more data emissions, so we need to emit the event with isSourceLoaded = true
@@ -619,6 +608,7 @@ export class TileManager extends Evented<SourceEventType> {
         // parent or child tiles that are *already* loaded.
         const zoom: number = coveringZoomLevel(projectedCamera, this._source);
         const retain: Record<string, OverscaledTileID> = this._updateRetainedTiles(idealTileIDs, zoom);
+        this._retainKeptTiles(retain, keptTileIDs, zoom);
 
         // enable fading for raster source except when using terrain which doesn't currently support fading
         const isRaster = isRasterType(this._source.type);
@@ -673,23 +663,34 @@ export class TileManager extends Evented<SourceEventType> {
         }
     }
 
+    /** Has the tile manager load and keep the tiles a strategy picks, together with those of its other strategies. */
+    addStrategy(strategy: TileStrategy): void {
+        this._strategies.push(strategy);
+    }
+
+    removeStrategy(strategy: TileStrategy): void {
+        this._strategies = this._strategies.filter((added) => added !== strategy);
+    }
+
+    /** Whether the source's tiles are needed: its layers draw them, see {@link TileManager.used}, or a strategy keeps them without drawing them. */
+    isNeeded(): boolean {
+        return !!this.used || this._strategies.some((strategy) => !strategy.drawn);
+    }
+
     /**
-     * Add ideal tiles needed for 3D terrain rendering
+     * Retains the tiles that are kept without being drawn, with the loaded parents and children that stand in for
+     * them while they load, and marks those that no drawn tile retains, so the source's layers skip them.
      */
-    _addTerrainIdealTiles(idealTileIDs: OverscaledTileID[]): OverscaledTileID[] {
-        const ancestors = [];
+    _retainKeptTiles(retain: Record<string, OverscaledTileID>, keptTileIDs: OverscaledTileID[], zoom: number): void {
+        this._keptOnlyIds.clear();
+        if (!keptTileIDs.length) return;
 
-        for (const tileID of idealTileIDs) {
-            if (tileID.canonical.z > this._source.minzoom) {
-                const parent = tileID.scaledTo(tileID.canonical.z - 1);
-                ancestors.push(parent);
-                // load very low zoom to calculate tile visibility in coveringTiles and high zoom levels correct
-                const parent2 = tileID.scaledTo(Math.max(this._source.minzoom, Math.min(tileID.canonical.z, 5)));
-                ancestors.push(parent2);
-            }
+        const retainForKept = this._updateRetainedTiles(keptTileIDs, zoom);
+        for (const id in retainForKept) {
+            if (retain[id]) continue;
+            retain[id] = retainForKept[id];
+            this._keptOnlyIds.add(id);
         }
-
-        return idealTileIDs.concat(ancestors);
     }
 
     releaseSymbolFadeTiles(): void {
@@ -926,7 +927,7 @@ export class TileManager extends Evented<SourceEventType> {
      * @param worldCoordinateHelper - the world mapping the camera was projected with
      * @returns result items have `{tile, minX, maxX, minY, maxY}`, where min/max bounding values are the given bounds transformed in into the coordinate space of this tile.
      */
-    tilesIn(pointQueryGeometry: Point[], maxPitchScaleFactor: number, has3DLayer: boolean, projectedCamera: ProjectedCamera | undefined = this.projectedCamera, worldCoordinateHelper: WorldCoordinateHelper | undefined = this.worldCoordinateHelper): TileResult[] {
+    tilesIn(pointQueryGeometry: Point[], maxPitchScaleFactor: number, has3DLayer: boolean, projectedCamera: ProjectedCamera | undefined = this.projectedCamera, worldCoordinateHelper: WorldCoordinateHelper | undefined = this.worldCoordinateHelper, terrain?: DrawnTerrain): TileResult[] {
         const tileResults: TileResult[] = [];
 
         if (!projectedCamera) return tileResults;
@@ -936,7 +937,7 @@ export class TileManager extends Evented<SourceEventType> {
             getCameraMath(projectedCamera).getCameraQueryGeometry(projectedCamera, pointQueryGeometry) :
             pointQueryGeometry;
 
-        const project = (point: Point) => getCameraMath(projectedCamera).screenPointToMercatorCoordinate(projectedCamera, worldCoordinateHelper, point, this.terrain);
+        const project = (point: Point) => getCameraMath(projectedCamera).screenPointToMercatorCoordinate(projectedCamera, worldCoordinateHelper, point, terrain);
         const queryGeometry = this.transformBbox(pointQueryGeometry, project, !allowWorldCopies);
         const cameraQueryGeometry = this.transformBbox(cameraPointQueryGeometry, project, !allowWorldCopies);
 
@@ -1012,7 +1013,7 @@ export class TileManager extends Evented<SourceEventType> {
     }
 
     getVisibleCoordinates(symbolLayer?: boolean): OverscaledTileID[] {
-        return this.getRenderableIds(symbolLayer).map((id) => this._inViewTiles.getTileById(id).tileID);
+        return this.getRenderableIds(symbolLayer).filter((id) => !this._keptOnlyIds.has(id)).map((id) => this._inViewTiles.getTileById(id).tileID);
     }
 
     hasTransition(): boolean {

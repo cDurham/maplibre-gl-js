@@ -8,6 +8,7 @@ import type {CameraState} from './camera_state.ts';
 import type {StyleState} from './style_state.ts';
 import type {TerrainState} from './terrain_state.ts';
 import type {Subscription} from '../util/util.ts';
+import type {TerrainSpecification} from '@maplibre/maplibre-gl-style-spec';
 
 /**
  * @internal
@@ -19,7 +20,7 @@ export type MapState = {
     readonly camera: CameraState;
     /** The state of the map's style, see `Style`, which the map also writes when it snapshots the style. */
     readonly style: StyleState;
-    /** The state of the map's terrain, see `TerrainTileManager`. */
+    /** The state of the map's terrain, see `Terrain`. */
     readonly terrain: TerrainState;
     /**
      * Whether the WebGL context was lost under a style, which the map rebuilds from {@link MapState.style} once the
@@ -40,9 +41,17 @@ export function createMapStore(): MapStore {
     return createStore<MapState>()(() => ({
         camera: createCameraState(createCameraViewState()),
         style: createStyleState(),
-        terrain: {demRevision: 0},
+        terrain: {demRevision: 0, options: null, optionsRevision: 0},
         styleLostWithContext: false
     }));
+}
+
+/**
+ * @internal
+ * Sets the terrain of the map in its store, or removes it with null, and raises {@link TerrainState.optionsRevision}.
+ */
+export function setTerrainOptions(store: MapStore, options: TerrainSpecification | null): void {
+    store.setState((state) => ({terrain: {...state.terrain, options, optionsRevision: state.terrain.optionsRevision + 1}}));
 }
 
 /**
