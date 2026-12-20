@@ -74,7 +74,7 @@ function drawExtrusionTiles(
 
         if (image) {
             context.activeTexture.set(gl.TEXTURE0);
-            tile.imageAtlasTexture.bind(gl.LINEAR, gl.CLAMP_TO_EDGE);
+            tile.imageAtlasTexture.bind('linear', 'clamp-to-edge');
             programConfiguration.updatePaintBuffers(crossfade);
         }
 
@@ -96,6 +96,6 @@ function drawExtrusionTiles(
         program.draw(context, context.gl.TRIANGLES, depthMode, stencilMode, colorMode, CullFaceMode.backCCW,
             uniformValues, terrainData, projectionData, layer.id, bucket.layoutVertexBuffer, bucket.indexBuffer,
             bucket.segments, layer.paint, frameRenderContext.projectedCamera.zoom,
-            programConfiguration, frameRenderContext.terrain && bucket.centroidVertexBuffer);
+            programConfiguration, frameRenderContext.isTerrainDrawn && bucket.centroidVertexBuffer);
     }
 }

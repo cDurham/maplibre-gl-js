@@ -20,6 +20,7 @@ import {Dispatcher} from '../util/dispatcher.ts';
 import {validateStyle, validateStyleAndEmit, validateAndEmit, emitValidationErrors, SPEC_SOURCE_TYPES} from './validate_style.ts';
 import {type QueryRenderedFeaturesOptions, type QueryRenderedFeaturesOptionsStrict, type QueryRenderedFeaturesResults, type QueryRenderedFeaturesResultsItem, type QuerySourceFeatureOptions, queryRenderedFeatures, queryRenderedSymbols, querySourceFeatures} from '../source/query_features.ts';
 import {TileManager} from '../tile/tile_manager.ts';
+import {LayerTileStrategy} from '../tile/tile_strategy.ts';
 import {derefLayers, emptyStyle, diff as diffStyles, type DiffCommand} from '@maplibre/maplibre-gl-style-spec';
 import {getGlobalWorkerPool} from '../util/global_worker_pool.ts';
 import {rtlMainThreadPluginFactory} from '../source/rtl_text_plugin_main_thread.ts';
@@ -28,6 +29,7 @@ import {PauseablePlacement} from './pauseable_placement.ts';
 import {ZoomHistory} from './zoom_history.ts';
 import {CrossTileSymbolIndex} from '../symbol/cross_tile_symbol_index.ts';
 import {createStyleState} from '../store/style_state.ts';
+import {setTerrainOptions, type MapStore} from '../store/map_state.ts';
 import {validateCustomStyleLayer} from './style_layer/custom_style_layer.ts';
 import {
     type GetDashesParameters,
@@ -45,7 +47,6 @@ import type {StyleLayer} from './style_layer.ts';
 import type {MapGeoJSONFeature, GeoJSONFeature} from '../util/vectortile_to_geojson.ts';
 import type Point from '@mapbox/point-geometry';
 import type {Map} from '../ui/map.ts';
-import type {MapStore} from '../store/map_state.ts';
 import type {StyleImage} from './style_image.ts';
 import type {GlyphMap} from './style_glyph.ts';
 import type {EvaluationParameters} from './evaluation_parameters.ts';
@@ -58,6 +59,7 @@ import type {
     LightSpecification,
     SourceSpecification,
     SpriteSpecification,
+    TerrainSpecification,
     ProjectionSpecification,
     SkySpecification,
     StateSpecification,
@@ -70,7 +72,6 @@ import type {CanvasSourceSpecification} from '../source/canvas_source.ts';
 import type {CustomLayerInterface} from './style_layer/custom_style_layer.ts';
 import type {Validator} from './validate_style.ts';
 import type {Projection} from '../geo/projection/projection.ts';
-import type {OverscaledTileID} from '../tile/tile_id.ts';
 import type {ProjectedCamera} from '../camera/projected_camera.ts';
 import type {WorldCoordinateHelper} from '../geo/world_types.ts';
 
@@ -235,6 +236,8 @@ export class Style extends Evented<MapEventType> {
      * an id from the style, and a `__proto__` id would otherwise resolve to `Object.prototype`.
      */
     tileManagers: Record<string, TileManager>;
+    /** Picks the tiles of a source's layers. The tile manager of each source has it while {@link isSourceUsed}. */
+    private readonly _layerTileStrategy: LayerTileStrategy;
     zoomHistory: ZoomHistory;
     _loaded: boolean;
     _changed: boolean;
@@ -262,6 +265,7 @@ export class Style extends Evented<MapEventType> {
 
         this.map = map;
         this._store = store;
+        this._layerTileStrategy = new LayerTileStrategy(map._zoomLevelsToOverscale);
         this._store.setState({style: createStyleState(options)});
         this.dispatcher = new Dispatcher(getGlobalWorkerPool(), map._getMapId()).setEventedParent(this);
         this.dispatcher.registerMessageHandler(MessageType.getGlyphs, (mapId, params) => {
@@ -326,10 +330,6 @@ export class Style extends Evented<MapEventType> {
         this.stylesheet = null;
         this.light = null;
         this.sky = null;
-        if (this.projection) {
-            this.projection.destroy();
-            delete this.projection;
-        }
         this._loaded = false;
         this._changed = false;
         this._updatedLayers = {};
@@ -537,7 +537,7 @@ export class Style extends Evented<MapEventType> {
         this.projection = projectionObjects.projection;
 
         for (const id in nextState.sources) {
-            this.addSource(id, nextState.sources[id], {validate: false});
+            this._addSource(id, nextState.sources[id], {validate: false});
         }
 
         if (nextState.sprite) {
@@ -557,7 +557,7 @@ export class Style extends Evented<MapEventType> {
         this.sky.setEventedParent(this);
 
         // The stylesheet's terrain was already validated as part of the style itself.
-        this.map.setTerrain(this.stylesheet.terrain ?? null, {validate: false});
+        this.setTerrain(this.stylesheet.terrain ?? null);
 
         this.fire(new MapStyleDataEvent('data'));
         this.fire(new MapStyleLoadEvent());
@@ -794,19 +794,7 @@ export class Style extends Evented<MapEventType> {
             this._resetUpdates();
         }
 
-        const managersUsedBefore = {};
-
-        // save 'used' status to managersUsedBefore object and reset all tileManagers 'used' field to false
-        for (const id in this.tileManagers) {
-            const tileManager = this.tileManagers[id];
-
-            // tileManager.used could be undefined, and managersUsedBefore[id] is also 'undefined'
-            managersUsedBefore[id] = tileManager.used;
-            tileManager.used = false;
-        }
-
-        // loop all layers and find layers that are not hidden at parameters.zoom
-        // and set used to true in tileManagers dictionary for the sources of these layers
+        const usedSources = new Set<string>();
         const availableImages = this.imageManager.listImages();
         for (const layerId of this._order) {
             const layer = this._layers[layerId];
@@ -814,25 +802,9 @@ export class Style extends Evented<MapEventType> {
             layer.recalculate(parameters, availableImages);
             if (layer.isHidden(parameters.zoom) || !layer.source) continue;
 
-            const tileManager = this.tileManagers[layer.source];
-            if (tileManager) tileManager.used = true;
+            usedSources.add(layer.source);
         }
-
-        // cross check managersUsedBefore against updated this.tileManagers dictionary
-        // if "used" field is different fire visibility event
-        for (const id in managersUsedBefore) {
-            const tileManager = this.tileManagers[id];
-
-            // (undefine !== false) will evaluate to true and fire an useless visibility event
-            // need force "falsy" values to boolean to avoid the case above
-            if (!!managersUsedBefore[id] !== !!tileManager.used) {
-                tileManager.fire(new MapSourceDataEvent('data',
-                    {
-                        sourceDataType: 'visibility',
-                        sourceId: id
-                    }));
-            }
-        }
+        this._updateUsedSources(usedSources);
 
         this.light.recalculate(parameters);
         this.sky.recalculate(parameters);
@@ -841,6 +813,35 @@ export class Style extends Evented<MapEventType> {
 
         if (changed) {
             this.fire(new MapStyleDataEvent('data'));
+        }
+    }
+
+    /** Whether a layer that is not hidden draws the tiles of a source. */
+    isSourceUsed(id: string): boolean {
+        return this.tileManagers[id].hasStrategy(this._layerTileStrategy);
+    }
+
+    /**
+     * Has each source pick the tiles of its layers for as long as a layer that is not hidden uses it, and fires a
+     * `visibility` event for each source whose use has changed, once all of them are up to date.
+     */
+    private _updateUsedSources(usedSources: Set<string>): void {
+        const changedIds: string[] = [];
+        for (const id in this.tileManagers) {
+            const tileManager = this.tileManagers[id];
+            const used = usedSources.has(id);
+            if (used === this.isSourceUsed(id)) continue;
+
+            changedIds.push(id);
+            if (used) {
+                tileManager.addStrategy(this._layerTileStrategy);
+            } else {
+                tileManager.removeStrategy(this._layerTileStrategy);
+            }
+        }
+
+        for (const id of changedIds) {
+            this.tileManagers[id]?.fire(new MapSourceDataEvent('data', {sourceDataType: 'visibility', sourceId: id}));
         }
     }
 
@@ -1022,7 +1023,7 @@ export class Style extends Evented<MapEventType> {
                 }
                 case 'setTerrain': {
                     const [terrain] = op.args;
-                    operations.push(() => this.map.setTerrain(terrain));
+                    operations.push(() => this.setTerrain(terrain ?? null));
                     break;
                 }
                 case 'setSky': {
@@ -1104,7 +1105,18 @@ export class Style extends Evented<MapEventType> {
         return this.imageManager.listImages();
     }
 
+    /**
+     * Adds a source to this stylesheet. Where the map's terrain names the source, as when it replaces one that was
+     * removed, the terrain is set again so that it reads this one.
+     */
     addSource(id: string, source: SourceSpecification | CanvasSourceSpecification, options: StyleSetterOptions = {}): void {
+        this._addSource(id, source, options);
+        const terrain = this._store.getState().terrain.options;
+        if (terrain?.source === id && this.tileManagers[id]) this.setTerrain(terrain);
+    }
+
+    /** Adds a source without setting the terrain, which a style that loads does once all of its sources are there. */
+    private _addSource(id: string, source: SourceSpecification | CanvasSourceSpecification, options: StyleSetterOptions): void {
         this._checkLoaded();
 
         if (this.tileManagers[id] !== undefined) {
@@ -1310,6 +1322,7 @@ export class Style extends Evented<MapEventType> {
         }
 
         layer.setEventedParent(null);
+        layer.releaseGPUResources?.();
 
         const index = this._order.indexOf(id);
         this._order.splice(index, 1);
@@ -1582,7 +1595,7 @@ export class Style extends Evented<MapEventType> {
 
         const sources = Object.fromEntries(Object.entries(this.tileManagers).map(([id, tileManager]) => [id, tileManager.serialize()]));
         const layers = this._serializeByIds(this._order, true);
-        const terrain = this.map.getTerrain() || undefined;
+        const terrain = this._store.getState().terrain.options || undefined;
         const myStyleSheet = this.stylesheet;
 
         return filterObject({
@@ -1739,10 +1752,7 @@ export class Style extends Evented<MapEventType> {
                     paramsStrict,
                     projectedCamera,
                     worldCoordinateHelper,
-                    this.map.terrain ?
-                        (id: OverscaledTileID, x: number, y: number) =>
-                            this.map.terrain.getElevation(id, x, y) :
-                        undefined)
+                    this.map.terrain)
             );
         }
 
@@ -1825,6 +1835,17 @@ export class Style extends Evented<MapEventType> {
             delete this.projection;
         }
         this._setProjectionInternal(resolvedProjection.type);
+    }
+
+    /**
+     * Sets the terrain of the map in its store, or removes it with null. The options are taken as valid.
+     * @throws when the style has no source with the ID the terrain names, leaving the terrain as it was
+     */
+    setTerrain(options: TerrainSpecification | null): void {
+        if (options && !this.tileManagers[options.source]) {
+            throw new Error(`cannot load terrain, because there exists no source with ID: ${options.source}`);
+        }
+        setTerrainOptions(this._store, options);
     }
 
     getSky(): SkySpecification {
@@ -1917,7 +1938,7 @@ export class Style extends Evented<MapEventType> {
     }
 
     /**
-     * Cancels pending requests and detaches the style from the RTL plugin, the map, and its sources, layers and images.
+     * Cancels pending requests, releases GPU resources and detaches the style from the map and its listeners.
      * Shared by `_remove` and `destroy`, so that nothing global keeps the style alive after either.
      */
     private _detach(): void {
@@ -1935,13 +1956,19 @@ export class Style extends Evented<MapEventType> {
         }
         rtlMainThreadPluginFactory().off(RTLPluginLoadedEventName, this._rtlPluginLoaded);
         for (const layerId in this._layers) {
-            this._layers[layerId].setEventedParent(null);
+            const layer = this._layers[layerId];
+            layer.setEventedParent(null);
+            layer.releaseGPUResources?.();
         }
         for (const id in this.tileManagers) {
             const tileManager = this.tileManagers[id];
             tileManager.setEventedParent(null);
             tileManager.onRemove(this.map);
         }
+        this.patternAtlas.destroy();
+        this.lineAtlas.destroy();
+        this.projection?.destroy();
+        delete this.projection;
         this.imageManager.setEventedParent(null);
         this.setEventedParent(null);
     }
@@ -1957,7 +1984,7 @@ export class Style extends Evented<MapEventType> {
 
     _updateSources(projectedCamera: ProjectedCamera, worldCoordinateHelper: WorldCoordinateHelper): void {
         for (const id in this.tileManagers) {
-            this.tileManagers[id].update(projectedCamera, worldCoordinateHelper, this.map.terrain);
+            this.tileManagers[id].update(projectedCamera, worldCoordinateHelper, this.map.terrain?.elevationProvider);
         }
     }
 
@@ -2243,7 +2270,6 @@ export class Style extends Evented<MapEventType> {
         // Destroy imageManager and clear images
         if (this.imageManager) {
             this.imageManager.destroy();
-            this.patternAtlas.destroy();
         }
 
         // Destroy glyphManager

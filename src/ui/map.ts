@@ -31,6 +31,7 @@ import {TaskQueue} from '../util/task_queue.ts';
 import {throttle} from '../util/throttle.ts';
 import {Terrain} from '../render/terrain.ts';
 import {RenderToTexture} from '../webgl/render_to_texture.ts';
+import {TerrainGPUResources} from '../webgl/terrain_gpu_resources.ts';
 import {config} from '../util/config.ts';
 import {defaultLocale} from './default_locale.ts';
 import {isAbortError} from '../util/abort_error.ts';
@@ -123,10 +124,20 @@ export type MapOptions = {
     /**
      * The step increment the zoom level will snap to.
      * For example, if `zoomSnap` is 1, the map will snap to whole integers during discrete zoom operations.
+     * A discrete step (zoom buttons, keyboard, double-click, double-tap) moves by `zoomSnap` when it is greater than 1.
      * If set to 0, zooming is continuous.
      * @defaultValue 0
      */
     zoomSnap?: number;
+    /**
+     * Where the `zoomSnap` grid starts: with a `zoomSnap` of 1 and a `zoomSnapOffset` of 0.25,
+     * the map snaps to 0.25, 1.25, 2.25, etc.
+     * For raster tiles drawn pixel-for-pixel at a fractional device pixel ratio, set it to
+     * `log2(tileScale / devicePixelRatio)`, where `tileScale` is the tiles' image scale (2 for `@2x`),
+     * e.g. 0.1926 for `@2x` tiles at 1.75, and update it when the ratio changes.
+     * @defaultValue 0
+     */
+    zoomSnapOffset?: number;
     /**
      * If set, an {@link AttributionControl} will be added to the map with the provided options.
      * To disable the attribution control, pass `false`.
@@ -518,6 +529,7 @@ const defaultOptions: Readonly<Partial<MapOptions>> = {
     interactive: true,
     bearingSnap: 7,
     zoomSnap: 0,
+    zoomSnapOffset: 0,
     attributionControl: defaultAttributionControlOptions,
     maplibreLogo: false,
     refreshExpiredTiles: true,
@@ -614,7 +626,7 @@ const defaultOptions: Readonly<Partial<MapOptions>> = {
  * @see [Display a map](https://maplibre.org/maplibre-gl-js/docs/examples/display-a-map/)
  */
 export class Map extends Evented<MapEventType> {
-    terrain: Terrain;
+    terrain: Terrain = null;
     style: Style;
     painter: Painter;
     _camera: Camera;
@@ -797,6 +809,7 @@ export class Map extends Evented<MapEventType> {
             maxPitch: resolvedOptions.maxPitch,
             bearingSnap: resolvedOptions.bearingSnap,
             zoomSnap: resolvedOptions.zoomSnap,
+            zoomSnapOffset: resolvedOptions.zoomSnapOffset,
             renderWorldCopies: resolvedOptions.renderWorldCopies,
             centerClampedToGround: resolvedOptions.centerClampedToGround,
             terrain: this.terrain,
@@ -806,6 +819,7 @@ export class Map extends Evented<MapEventType> {
         });
         this._camera.setEventedParent(this);
         subscribeToSlice(this._store, (state) => state.camera.view.zoom, this._updateProjectionTransition);
+        subscribeToSlice(this._store, (state) => state.terrain.options, this._applyTerrainOptions);
 
         this._interactive = resolvedOptions.interactive;
         this._maxTileCacheSize = resolvedOptions.maxTileCacheSize;
@@ -849,10 +863,7 @@ export class Map extends Evented<MapEventType> {
         this.on('move', () => this._update(false));
         this.on('moveend', () => this._update(false));
         this.on('zoom', () => this._update(true));
-        this.on('terrain', () => {
-            this.painter.markTerrainDepthDirty();
-            this._update(true);
-        });
+        this.on('terrain', () => this._update(true));
         this.once('idle', () => this._idleTriggered = true);
 
         this._eventFactory = new MapEventFactory(this);
@@ -1210,7 +1221,7 @@ export class Map extends Evented<MapEventType> {
      */
     zoomTo(zoom: number, options?: EaseToOptions | null, eventData?: any): this { this._camera.zoomTo(zoom, options, eventData); return this; }
     /**
-     * Incrementally increases the map's zoom level by 1, first snapping to the nearest `zoomSnap` increment.
+     * Incrementally increases the map's zoom level by 1, or by `zoomSnap` when it is greater than 1, snapping to the nearest `zoomSnap` increment.
      *
      * Triggers the following events: `movestart`, `move`, `moveend`, `zoomstart`, `zoom`, and `zoomend`.
      *
@@ -1224,7 +1235,7 @@ export class Map extends Evented<MapEventType> {
      */
     zoomIn(options?: AnimationOptions, eventData?: any): this { this._camera.zoomIn(options, eventData); return this; }
     /**
-     * Decreases the map's zoom level by 1, first snapping to the nearest `zoomSnap` increment.
+     * Decreases the map's zoom level by 1, or by `zoomSnap` when it is greater than 1, snapping to the nearest `zoomSnap` increment.
      *
      * Triggers the following events: `movestart`, `move`, `moveend`, `zoomstart`, `zoom`, and `zoomend`.
      *
@@ -1300,6 +1311,18 @@ export class Map extends Evented<MapEventType> {
      * @param snap - The zoom snap level to set.
      */
     setZoomSnap(snap: number): this { this._camera.setZoomSnap(snap); return this; }
+    /**
+     * Returns where the map's zoom snap grid starts.
+     *
+     * @returns The map's current zoom snap offset.
+     */
+    getZoomSnapOffset(): number { return this._camera.getZoomSnapOffset(); }
+    /**
+     * Sets where the map's zoom snap grid starts.
+     *
+     * @param offset - The zoom snap offset to set.
+     */
+    setZoomSnapOffset(offset: number): this { this._camera.setZoomSnapOffset(offset); return this; }
     /**
      * Returns the current padding applied around the map viewport.
      *
@@ -2863,7 +2886,6 @@ export class Map extends Evented<MapEventType> {
                 this._frameRequest.abort();
                 this._frameRequest = null;
             }
-            this.style?.projection?.destroy();
             delete this.style;
             return this;
         } else {
@@ -3064,6 +3086,15 @@ export class Map extends Evented<MapEventType> {
             return this;
         }
 
+        this.style.setTerrain(options);
+        return this;
+    }
+
+    /**
+     * Builds the terrain the map's store holds, or removes the map's terrain when it holds none, see
+     * {@link TerrainState.options}.
+     */
+    private _applyTerrainOptions = (options: TerrainSpecification | null): void => {
         // clear event handlers
         if (this._terrainDataCallback) this.style.off('data', this._terrainDataCallback);
 
@@ -3073,30 +3104,18 @@ export class Map extends Evented<MapEventType> {
                 this.terrain.destroy();
             }
             this.terrain = null;
-            this.painter.renderToTexture = null;
-            this.painter.destroyRTTResources();
+            this._setTerrainRenderers(null);
             this._camera.setTerrain(null);
         } else {
             // add terrain
             const tileManager = this.style.tileManagers[options.source];
-            if (!tileManager) throw new Error(`cannot load terrain, because there exists no source with ID: ${options.source}`);
             // Update terrain tiles when adding new terrain
             if (this.terrain === null) tileManager.reload();
-            // Warn once if user is using the same source for hillshade/color-relief and terrain
-            for (const index in this.style._layers) {
-                const thisLayer = this.style._layers[index];
-                if (thisLayer.type === 'hillshade' && thisLayer.source === options.source) {
-                    warnOnce('You are using the same source for a hillshade layer and for 3D terrain. Please consider using two separate sources to improve rendering quality.');
-                }
-                if (thisLayer.type === 'color-relief' && thisLayer.source === options.source) {
-                    warnOnce('You are using the same source for a color-relief layer and for 3D terrain. Please consider using two separate sources to improve rendering quality.');
-                }
-            }
             if (this.terrain) {
                 this.terrain.destroy();
             }
-            this.terrain = new Terrain(this.painter, tileManager, options, this._store, this._terrainSkirtLength, () => this._camera.context.worldCoordinateHelper);
-            this.painter.renderToTexture = new RenderToTexture(this.painter, this.terrain);
+            this.terrain = new Terrain(tileManager, options, this._store, () => this._camera.context.worldCoordinateHelper, () => this.painter);
+            this._setTerrainRenderers(this.terrain);
             this._camera.setTerrain(this.terrain);
             this._terrainDataCallback = e => this._handleTerrainDataEvent(e, options.source);
             this.style.on('data', this._terrainDataCallback);
@@ -3104,12 +3123,29 @@ export class Map extends Evented<MapEventType> {
 
         this.style.triggerSymbolPlacement();
         this.fire(new MapTerrainEvent({terrain: options}));
-        return this;
+    };
+
+    /**
+     * Replaces what the painter draws the terrain with, freeing the GPU resources of the terrain drawn before.
+     */
+    private _setTerrainRenderers(terrain: Terrain | null): void {
+        const painter = this.painter;
+        painter.renderToTexture?.destroy();
+        painter.terrainGPUResources?.destroy();
+        painter.renderToTexture = terrain ? new RenderToTexture(painter, terrain.tileSize) : null;
+        painter.terrainGPUResources = terrain ? new TerrainGPUResources(painter, terrain.elevationProvider, this._store, this._terrainSkirtLength) : null;
     }
 
+    /**
+     * Has the terrain tiles draw again what new data of the style changes. A style can still fire events once the
+     * painter is destroyed, when there is nothing left to draw them with.
+     */
     private _handleTerrainDataEvent(event: MapStyleDataEvent | MapSourceDataEvent, terrainSourceId: string): void {
+        const {renderToTexture} = this.painter;
+        if (!renderToTexture) return;
+
         if (event.dataType === 'style') {
-            this.terrain.tileManager.releaseAllRTT();
+            renderToTexture.release();
             return;
         }
 
@@ -3119,10 +3155,10 @@ export class Map extends Evented<MapEventType> {
 
         if (!event.tile) return;
         if (event.source?.type === 'image') {
-            this.terrain.tileManager.releaseAllRTT();
+            renderToTexture.release();
             return;
         }
-        this.terrain.tileManager.releaseRTT(event.tile.tileID);
+        renderToTexture.release(event.tile.tileID);
     }
 
     /**
@@ -3134,7 +3170,7 @@ export class Map extends Evented<MapEventType> {
      * ```
      */
     getTerrain(): TerrainSpecification | null {
-        return this.terrain?.options ?? null;
+        return this._store.getState().terrain.options;
     }
 
     /**
@@ -4323,7 +4359,7 @@ export class Map extends Evented<MapEventType> {
             throw new GPUInitializationError(attributes, creationEvent);
         }
 
-        this.painter = new Painter(gl, this._store);
+        this.painter = new Painter(gl);
     }
 
     /**
@@ -4579,14 +4615,7 @@ export class Map extends Evented<MapEventType> {
             this.style._updateSources(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper);
         }
 
-        // update terrain stuff
-        if (this.terrain) {
-            const renderableTilesChanged = this.terrain.tileManager.update(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, this.terrain);
-            // The cached samplers and coverage index are only valid for the tile set they were built from.
-            if (renderableTilesChanged) {
-                this.terrain.resetElevationCache();
-            }
-        }
+        const terrainTileIDs = this.terrain?.update(this._camera.projectedCamera) ?? [];
         this._camera.followTerrain();
 
         this._placementDirty = this.style?._updatePlacement(this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, this.showCollisionBoxes, fadeDuration, this._crossSourceCollisions, globeRenderingChanged);
@@ -4596,6 +4625,7 @@ export class Map extends Evented<MapEventType> {
 
         // Actually draw
         this.painter.render(this.style, this._camera.projectedCamera, this._camera.context.worldCoordinateHelper, {
+            terrainTileIDs,
             showTileBoundaries: this.showTileBoundaries,
             showOverdrawInspector: this._showOverdrawInspector,
             rotating: this.isRotating(),

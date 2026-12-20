@@ -8,7 +8,7 @@ import {MercatorCoordinate, mercatorXfromLng, mercatorYfromLat} from '../geo/mer
 import {LngLatBounds} from '../geo/lng_lat_bounds.ts';
 import {getMercatorTileCoordinates, tileCoordinatesToMercatorCoordinates} from '../geo/projection/mercator_utils.ts';
 import {angularCoordinatesToSurfaceVector, clampToSphere, getGlobeRadiusPixels, horizonPlaneToCenterAndRadius, mercatorCoordinatesToAngularCoordinatesRadians, planetScaleAtLatitude, projectTileCoordinatesToSphere, radiusAtElevation, raySphereIntersection, sphereSurfacePointToCoordinates} from '../geo/projection/globe_utils.ts';
-import {bisect, sampleAt, isBelowTerrainSample, TERRAIN_OCCLUSION_MARGIN, type TerrainCoverageIndex, type TerrainSample} from '../render/terrain_coverage.ts';
+import {bisect, isBelowTerrainSample, TERRAIN_OCCLUSION_MARGIN, type CameraMath} from './camera_math.ts';
 import {createFrustum, type Frustum} from '../util/primitives/frustum.ts';
 import {getCenterOffset} from '../store/camera_view_state.ts';
 import {cameraPointQueryGeometry, clipPointToScreenPoint} from './projected_camera.ts';
@@ -17,9 +17,9 @@ import {NEAR_Z_HEIGHT_DIVISOR} from './mercator_camera_math.ts';
 import type {LngLat} from '../geo/lng_lat.ts';
 import type {CameraMetrics, VerticalPerspectiveProjectedCamera} from './projected_camera.ts';
 import type {NearFarZ} from './camera_types.ts';
-import type {CameraMath} from './camera_math.ts';
-import type {PointProjection} from '../symbol/projection.ts';
+import type {DrawnSurface, TerrainSample} from '../render/terrain_drawn_surface.ts';
 import type {Terrain} from '../render/terrain.ts';
+import type {PointProjection} from '../symbol/projection.ts';
 import type {CustomLayerProjectionData, ProjectionDataParams, RendererProjectionData} from '../geo/projection/projection_data.ts';
 import type {WorldCoordinateHelper} from '../geo/world_types.ts';
 
@@ -34,8 +34,7 @@ const MAX_MERCATOR_Y = 1 - 1e-9;
  * `origin` and the unit-length `direction` are on the unit sphere, and terrain elevations are in meters above sea level.
  */
 type GlobeRay = {
-    index: TerrainCoverageIndex;
-    exaggeration: number;
+    surface: DrawnSurface;
     origin: vec3;
     direction: vec3;
 };
@@ -423,7 +422,7 @@ function globeSampleAt(ray: GlobeRay, t: number): {sample: TerrainSample; radius
     const lngLat = sphereSurfacePointToCoordinates(surface);
     const projected = MercatorCoordinate.fromLngLat(lngLat);
     const mercator = new MercatorCoordinate(projected.x, clamp(projected.y, 0, MAX_MERCATOR_Y));
-    const sample = sampleAt(ray.index, ray.exaggeration, mercator.x, mercator.y, false);
+    const sample = ray.surface.sampleAt(mercator.x, mercator.y, false);
     // The globe mesh caps the poles at elevation zero, matching the GLOBE branch of get_elevation.
     const elevation = Math.abs(lngLat.lat) > MAX_VALID_LATITUDE ? 0 : sample.elevation;
     return {sample: {...sample, elevation}, radius, mercator};
@@ -453,6 +452,32 @@ function rayParameter(origin: vec3, direction: vec3, point: vec3): number {
 
 const IDENTITY_FOG_MATRIX = createIdentityMat4f32();
 
+/** @internal Projects a tile point on the globe and checks whether the planet hides it from the camera. */
+export function projectVerticalPerspectiveTileCoordinates(projectedCamera: VerticalPerspectiveProjectedCamera, x: number, y: number, unwrappedTileID: UnwrappedTileID, elevation?: number): PointProjection {
+    const canonical = unwrappedTileID.canonical;
+    const spherePos = projectTileCoordinatesToSphere(x, y, canonical.x, canonical.y, canonical.z);
+    const vectorMultiplier = radiusAtElevation(elevation ?? 0.0);
+    const elevatedX = spherePos[0] * vectorMultiplier;
+    const elevatedY = spherePos[1] * vectorMultiplier;
+    const elevatedZ = spherePos[2] * vectorMultiplier;
+    const pos: vec4 = [elevatedX, elevatedY, elevatedZ, 1];
+    vec4.transformMat4(pos, pos, projectedCamera.modelViewProjectionMatrix);
+
+    let isOccluded: boolean;
+    if (vectorMultiplier <= 1.0) {
+        const plane = projectedCamera.clippingPlane;
+        isOccluded = plane[0] * spherePos[0] + plane[1] * spherePos[1] + plane[2] * spherePos[2] + plane[3] < 0.0;
+    } else {
+        isOccluded = isLineOfSightBlocked(projectedCamera, elevatedX, elevatedY, elevatedZ);
+    }
+
+    return {
+        point: new Point(pos[0] / pos[3], pos[1] / pos[3]),
+        signedDistanceFromCamera: pos[3],
+        isOccluded
+    };
+}
+
 /** @internal The {@link CameraMath} of the vertical perspective projection, which draws the planet as a sphere. */
 export class VerticalPerspectiveCameraMath implements CameraMath {
     getProjectionData(projectedCamera: VerticalPerspectiveProjectedCamera, params: ProjectionDataParams): RendererProjectionData {
@@ -472,11 +497,11 @@ export class VerticalPerspectiveCameraMath implements CameraMath {
 
     /** See {@link CameraMath.isLocationOccluded}. */
     isLocationOccluded(projectedCamera: VerticalPerspectiveProjectedCamera, worldCoordinateHelper: WorldCoordinateHelper, lngLat: LngLat, terrain?: Terrain, elevation?: number): boolean {
-        const coverage = terrain?.getCoverageIndex();
-        elevation ??= coverage ? terrain.getElevationForLngLat(lngLat, projectedCamera.tileZoom) : 0;
+        const surface = terrain?.getDrawnSurface();
+        elevation ??= surface ? terrain.getElevationForLngLat(lngLat, projectedCamera.tileZoom) : 0;
         const location = raisedSurfaceVector(lngLat, elevation);
         if (!isSurfacePointVisible(projectedCamera, location)) return true;
-        if (!coverage) return false;
+        if (!surface) return false;
 
         const clip = projectSurfacePointToClipPoint(projectedCamera, location);
         const w = clip[3];
@@ -533,28 +558,7 @@ export class VerticalPerspectiveCameraMath implements CameraMath {
     }
 
     projectTileCoordinates(projectedCamera: VerticalPerspectiveProjectedCamera, x: number, y: number, unwrappedTileID: UnwrappedTileID, elevation?: number): PointProjection {
-        const canonical = unwrappedTileID.canonical;
-        const spherePos = projectTileCoordinatesToSphere(x, y, canonical.x, canonical.y, canonical.z);
-        const vectorMultiplier = radiusAtElevation(elevation ?? 0.0);
-        const elevatedX = spherePos[0] * vectorMultiplier;
-        const elevatedY = spherePos[1] * vectorMultiplier;
-        const elevatedZ = spherePos[2] * vectorMultiplier;
-        const pos: vec4 = [elevatedX, elevatedY, elevatedZ, 1];
-        vec4.transformMat4(pos, pos, projectedCamera.modelViewProjectionMatrix);
-
-        let isOccluded: boolean;
-        if (vectorMultiplier <= 1.0) {
-            const plane = projectedCamera.clippingPlane;
-            isOccluded = plane[0] * spherePos[0] + plane[1] * spherePos[1] + plane[2] * spherePos[2] + plane[3] < 0.0;
-        } else {
-            isOccluded = isLineOfSightBlocked(projectedCamera, elevatedX, elevatedY, elevatedZ);
-        }
-
-        return {
-            point: new Point(pos[0] / pos[3], pos[1] / pos[3]),
-            signedDistanceFromCamera: pos[3],
-            isOccluded
-        };
+        return projectVerticalPerspectiveTileCoordinates(projectedCamera, x, y, unwrappedTileID, elevation);
     }
 
     calculateFogMatrix(_data: VerticalPerspectiveProjectedCamera, _unwrappedTileID: UnwrappedTileID): mat4 {
@@ -700,20 +704,20 @@ export class VerticalPerspectiveCameraMath implements CameraMath {
 
     /** See {@link CameraMath.screenTerrainPointToMercatorCoordinate}. */
     screenTerrainPointToMercatorCoordinate(projectedCamera: VerticalPerspectiveProjectedCamera, _worldCoordinateHelper: WorldCoordinateHelper, p: Point, terrain: Terrain): MercatorCoordinate | null {
-        const index = terrain.getCoverageIndex();
-        if (!index) return null;
+        const surface = terrain.getDrawnSurface();
+        if (!surface) return null;
 
         const origin = projectedCamera.cameraPosition;
         const direction = rayDirectionFromPixel(projectedCamera, p);
-        const outer = raySphereIntersection(origin, direction, radiusAtElevation(index.maxElevation));
+        const outer = raySphereIntersection(origin, direction, radiusAtElevation(surface.maxElevation));
         if (!outer) return null;
-        const inner = raySphereIntersection(origin, direction, radiusAtElevation(index.minElevation));
+        const inner = raySphereIntersection(origin, direction, radiusAtElevation(surface.minElevation));
 
         const tStart = Math.max(outer.tMin, 0);
         const tEnd = inner ? inner.tMin : outer.tMax;
         if (tEnd <= tStart) return null;
 
-        const ray: GlobeRay = {index, exaggeration: terrain.exaggeration, origin, direction};
+        const ray: GlobeRay = {surface, origin, direction};
 
         let previousT = 0;
         for (let i = 0; i <= GLOBE_SAMPLES; i++) {

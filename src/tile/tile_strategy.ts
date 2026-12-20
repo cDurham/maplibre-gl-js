@@ -1,0 +1,141 @@
+import {coveringTiles, type MinMaxElevationProvider} from '../geo/projection/covering_tiles.ts';
+import {getCameraMath} from '../camera/camera_math_factory.ts';
+import {OverscaledTileID} from './tile_id.ts';
+
+import type {Source} from '../source/source.ts';
+import type {TerrainGrid} from './terrain_grid.ts';
+import type {ProjectedCamera} from '../camera/projected_camera.ts';
+import type {WorldCoordinateHelper} from '../geo/world_types.ts';
+
+/**
+ * @internal
+ * The view a {@link TileStrategy} picks tiles for.
+ */
+export type TileView = {
+    projectedCamera: ProjectedCamera;
+    worldCoordinateHelper: WorldCoordinateHelper;
+    /** Gives the lowest and highest elevation of the terrain the tiles are picked over, when there is a terrain. */
+    elevationProvider?: MinMaxElevationProvider;
+    /** The highest elevation above the terrain at which the source's layers draw. */
+    maxContentElevation: number;
+};
+
+/**
+ * @internal
+ * The tiles a {@link TileStrategy} picks. All of them are loaded and kept.
+ */
+export type PickedTiles = {
+    /** The tiles the source's layers draw. */
+    draw: OverscaledTileID[];
+    /** The tiles the consumer reads, which the source's layers leave out unless `draw` has them as well. */
+    keep: OverscaledTileID[];
+};
+
+/**
+ * @internal
+ * Picks the tiles of a source that a consumer of the source needs for a view. A source is needed for as long as its
+ * tile manager has a strategy, see {@link TileManager.isNeeded}.
+ */
+export interface TileStrategy {
+    /**
+     * @param source - the source of the tile manager that asks
+     */
+    getTileIDs(source: Source, view: TileView): PickedTiles;
+}
+
+/**
+ * @internal
+ * Picks the tiles the layers of a source draw. The style adds it to the tile manager of each source that a layer that
+ * is not hidden uses.
+ */
+export class LayerTileStrategy implements TileStrategy {
+    private readonly _zoomLevelsToOverscale: number | undefined;
+
+    /**
+     * @param zoomLevelsToOverscale - see {@link MapOptions.zoomLevelsToOverscale}
+     */
+    constructor(zoomLevelsToOverscale?: number) {
+        this._zoomLevelsToOverscale = zoomLevelsToOverscale;
+    }
+
+    getTileIDs(source: Source, {projectedCamera, worldCoordinateHelper, elevationProvider, maxContentElevation}: TileView): PickedTiles {
+        if (source.tileID) { // image source
+            const draw = getCameraMath(projectedCamera).getVisibleUnwrappedCoordinates(projectedCamera, worldCoordinateHelper, source.tileID)
+                .map((unwrapped) => new OverscaledTileID(unwrapped.canonical.z, unwrapped.wrap, unwrapped.canonical.z, unwrapped.canonical.x, unwrapped.canonical.y));
+            return {draw, keep: []};
+        }
+
+        const tileIDs = coveringTiles(projectedCamera, worldCoordinateHelper, {
+            tileSize: source.tileSize,
+            minzoom: source.minzoom,
+            maxzoom: source.type === 'vector' && this._zoomLevelsToOverscale !== undefined
+                ? Math.max(source.maxzoom, projectedCamera.maxZoom - this._zoomLevelsToOverscale)
+                : source.maxzoom,
+            roundZoom: source.roundZoom,
+            reparseOverscaled: source.reparseOverscaled,
+            elevationProvider,
+            calculateTileZoom: source.calculateTileZoom,
+            maxContentElevation,
+        });
+
+        return {draw: inBounds(source, tileIDs), keep: []};
+    }
+}
+
+/**
+ * @internal
+ * Picks the tiles of a raster-dem source that the terrain reads its elevation from.
+ */
+export class TerrainDEMTileStrategy implements TileStrategy {
+    /** The grid the terrain is drawn on, under whose tiles the source's tiles are picked. */
+    readonly grid: TerrainGrid;
+
+    constructor(grid: TerrainGrid) {
+        this.grid = grid;
+    }
+
+    getTileIDs(source: Source, view: TileView): PickedTiles {
+        const {minzoom} = source;
+        const tileIDs = new Map<string, OverscaledTileID>();
+        for (const tileID of this._getTileIDsInView(source, view)) tileIDs.set(tileID.key, tileID);
+
+        // also load parent tiles for complete rendering of 3d terrain levels
+        for (const tileID of [...tileIDs.values()]) {
+            const {z} = tileID.canonical;
+            if (z <= minzoom) continue;
+            const parent = tileID.scaledTo(z - 1);
+            if (tileIDs.has(parent.key)) continue;
+            tileIDs.set(parent.key, parent);
+            // load very low zoom to calculate tile visibility in coveringTiles and high zoom levels correct
+            const ancestor = tileID.scaledTo(Math.max(minzoom, Math.min(z, 5)));
+            tileIDs.set(ancestor.key, ancestor);
+        }
+
+        return {draw: [], keep: [...tileIDs.values()]};
+    }
+
+    /**
+     * The source's tiles under the terrain's tiles. A source with its own level of detail, see
+     * {@link Map.setSourceTileLodParams}, has its tiles searched for by themselves.
+     */
+    private _getTileIDsInView(source: Source, {projectedCamera, worldCoordinateHelper, elevationProvider}: TileView): OverscaledTileID[] {
+        if (source.calculateTileZoom) {
+            return inBounds(source, coveringTiles(projectedCamera, worldCoordinateHelper, {
+                tileSize: this.grid.tileSize,
+                minzoom: source.minzoom,
+                maxzoom: source.maxzoom,
+                elevationProvider,
+                calculateTileZoom: source.calculateTileZoom,
+            }));
+        }
+
+        const tileIDs = this.grid.getTileIDs(projectedCamera, worldCoordinateHelper)
+            .filter((tileID) => tileID.canonical.z >= source.minzoom)
+            .map((tileID) => tileID.scaledTo(Math.min(tileID.canonical.z, source.maxzoom)));
+        return inBounds(source, tileIDs);
+    }
+}
+
+function inBounds(source: Source, tileIDs: OverscaledTileID[]): OverscaledTileID[] {
+    return source.hasTile ? tileIDs.filter((tileID) => source.hasTile(tileID)) : tileIDs;
+}

@@ -1,5 +1,3 @@
-import {now} from '../util/time_control.ts';
-import {mat4} from 'gl-matrix';
 import {EXTENT} from '../data/extent.ts';
 import {SegmentVector} from '../data/segment.ts';
 import {RasterBoundsArray, PosArray, TriangleIndexArray, LineStripIndexArray} from '../data/array_types.g.ts';
@@ -10,7 +8,6 @@ import {ProgramCache} from '../webgl/program_cache.ts';
 import {StencilMode} from '../webgl/stencil_mode.ts';
 import {ColorMode} from '../webgl/color_mode.ts';
 import {CullFaceMode} from '../webgl/cull_face_mode.ts';
-import {Texture} from '../webgl/texture.ts';
 import {Color} from '@maplibre/maplibre-gl-style-spec';
 import {selectDebugSource, webglDrawFunctions, type DrawFunctions} from '../webgl/draw/index.ts';
 import {layerBlendsInShader} from '../webgl/draw/draw_layer_composite.ts';
@@ -31,8 +28,8 @@ import {isColorReliefStyleLayer} from '../style/style_layer/color_relief_style_l
 import {isRasterStyleLayer} from '../style/style_layer/raster_style_layer.ts';
 import {isBackgroundStyleLayer} from '../style/style_layer/background_style_layer.ts';
 import {isCustomStyleLayer} from '../style/style_layer/custom_style_layer.ts';
-import {subscribeToSlice} from '../store/map_state.ts';
 
+import type {Texture} from '../webgl/texture.ts';
 import type {OverscaledTileID} from '../tile/tile_id.ts';
 import type {TileManager} from '../tile/tile_manager.ts';
 import type {Style} from '../style/style.ts';
@@ -43,24 +40,9 @@ import type {VertexBuffer} from '../webgl/vertex_buffer.ts';
 import type {IndexBuffer} from '../webgl/index_buffer.ts';
 import type {IRenderToTexture} from './render_to_texture_interface.ts';
 import type {Framebuffer} from '../webgl/framebuffer.ts';
-import type {RTTFingerprint} from '../webgl/rtt_fingerprint.ts';
 import type {ProjectedCamera} from '../camera/projected_camera.ts';
 import type {WorldCoordinateHelper} from '../geo/world_types.ts';
-import type {MapStore} from '../store/map_state.ts';
-import type {Subscription} from '../util/util.ts';
-
-/**
- * Holds the texture used to render a 2D tile so it can be draped over 3D
- * terrain. All RTTObjects share a single FBO owned by the Painter; the
- * texture is swapped in via `Painter.bindRTT` before each render pass.
- * Owned by a `Tile` while in use, recycled via `Painter.releaseRTT` when
- * the tile no longer needs it.
- */
-export type RTTObject = {
-    texture: Texture;
-    size: number;
-    fingerprint?: RTTFingerprint;
-};
+import type {TerrainGPUResources} from '../webgl/terrain_gpu_resources.ts';
 
 /**
  * @internal
@@ -70,23 +52,11 @@ export class Painter {
     drawFunctions: DrawFunctions;
     context: Context;
     renderToTexture: IRenderToTexture;
+    /** What the terrain is drawn with, while the map has a terrain. */
+    terrainGPUResources: TerrainGPUResources | null = null;
     _tileTextures: {
         [_: number]: Texture[];
     };
-    /**
-     * A pool of recyclable {@link RTTObject}s (textures only; the FBO is shared).
-     */
-    _rttObjectRecyclePool: RTTObject[];
-    /**
-     * Shared FBO used by all RTT render passes. The color attachment is
-     * swapped to the target RTTObject's texture via {@link bindRTT}.
-     * Created lazily on first use.
-     */
-    _rttSharedFbo: {
-        fbo: Framebuffer;
-        depthRenderbuffer: WebGLRenderbuffer;
-        size: number;
-    } | null;
     /**
      * Shared scratch FBO (color + depth-stencil) used by `{line,fill}-layer-opacity` and `{line,fill}-layer-blend`.
      * The layer is rendered into this FBO, then composited into whatever framebuffer was previously bound
@@ -94,8 +64,6 @@ export class Painter {
      * Resized in place to match the target dimensions.
      */
     layerCompositeFbo: Framebuffer | null;
-    /** Copy of the composite target's scissor box, sampled as the backdrop by shader-evaluated `{line,fill}-layer-blend`. */
-    layerCompositeBackdrop: {texture: WebGLTexture; width: number; height: number} | null;
     width: number;
     height: number;
     tileExtentBuffer: VertexBuffer;
@@ -117,32 +85,14 @@ export class Painter {
     programCache: ProgramCache;
     debugOverlayTexture: Texture;
     debugOverlayCanvas: HTMLCanvasElement;
-    // this object stores the current camera-matrix and the last render time
-    // of the terrain depth framebuffer.
-    // every time the camera-matrix changes the depth framebuffer will be redrawn.
-    terrainFacilitator: {depthDirty: boolean; matrix: mat4; renderTime: number};
-    /** The painter's subscriptions to the map's store. */
-    private readonly _subscriptions: Subscription[];
-
-    /**
-     * @param store - the map's store, whose terrain DEM revision marks the terrain depth dirty, see
-     * {@link Painter.markTerrainDepthDirty}
-     */
-    constructor(gl: WebGL2RenderingContext, store: MapStore) {
+    constructor(gl: WebGL2RenderingContext) {
         this.drawFunctions = webglDrawFunctions;
         this.context = new Context(gl);
         this.programCache = new ProgramCache(this.context);
         this.layerCompositeFbo = null;
-        this.layerCompositeBackdrop = null;
         this._tileTextures = {};
-        this._rttObjectRecyclePool = [];
-        this._rttSharedFbo = null;
-        this.terrainFacilitator = {depthDirty: true, matrix: mat4.identity(new Float64Array(16)), renderTime: 0};
 
         this.setup();
-        this._subscriptions = [
-            subscribeToSlice(store, (state) => state.terrain.demRevision, () => this.markTerrainDepthDirty())
-        ];
     }
 
     /*
@@ -258,6 +208,7 @@ export class Painter {
             projectedCamera,
             worldCoordinateHelper,
             terrain: style.map.terrain ?? null,
+            terrainGPUResources: this.terrainGPUResources,
             data,
             context: this.context,
             programCache: this.programCache,
@@ -282,7 +233,7 @@ export class Painter {
 
         for (const id in tileManagers) {
             const tileManager = tileManagers[id];
-            if (tileManager.used) {
+            if (style.isSourceUsed(id)) {
                 tileManager.prepare(this.context);
             }
 
@@ -303,7 +254,7 @@ export class Painter {
         this.maybeDrawDepth(frameRenderContext);
 
         if (this.renderToTexture) {
-            this.renderToTexture.prepareForRender(style, projectedCamera.zoom, data.moving);
+            this.renderToTexture.prepareForRender(style, projectedCamera.zoom, data.moving, data.terrainTileIDs);
             // this is disabled, because render-to-texture is rendering all layers from bottom to top.
             frameRenderContext.opaquePassCutoff = 0;
         }
@@ -378,7 +329,7 @@ export class Painter {
                 globeDepthRendered = true;
                 // Render the globe sphere into the depth buffer - but only if globe is enabled and terrain is disabled.
                 // There should be no need for explicitly writing tile depths when terrain is enabled.
-                if (data.isRenderingGlobe && !frameRenderContext.terrain) {
+                if (data.isRenderingGlobe && !frameRenderContext.isTerrainDrawn) {
                     this._renderTilesDepthBuffer(frameRenderContext);
                 }
             }
@@ -413,7 +364,7 @@ export class Painter {
         }
 
         // a frame at rest has reused every pooled drape it needs; the rest stay resident until freed here
-        if (this.renderToTexture && !data.moving) this.clearRTTPool();
+        if (this.renderToTexture && !data.moving) this.renderToTexture.freeUnusedTextures();
 
         // Set defaults for most GL values so that anyone using the state after the render
         // encounters more expected values.
@@ -421,37 +372,17 @@ export class Painter {
     }
 
     /**
-     * Invalidates cached terrain depth so the next eligible depth pass redraws it.
-     * DEM data can change the rendered surface while the camera and terrain tile set stay unchanged.
-     * Repeated calls coalesce without rendering or scheduling a frame, even if terrain is not yet present.
-     */
-    markTerrainDepthDirty(): void {
-        this.terrainFacilitator.depthDirty = true;
-    }
-
-    /**
-     * Updates the depth framebuffer after explicit invalidation, camera movement, or tile reloading.
+     * Updates the depth framebuffer after explicit invalidation, camera movement, or a change of the terrain tiles.
      */
     maybeDrawDepth(frameRenderContext: FrameRenderContext): void {
-        if (!frameRenderContext.data.projectionShaderVariant || !frameRenderContext.terrain) {
+        const {data, terrainGPUResources} = frameRenderContext;
+        if (!data.projectionShaderVariant || !terrainGPUResources) {
             return;
         }
-        const prevMatrix = this.terrainFacilitator.matrix;
-        const currMatrix = frameRenderContext.projectedCamera.modelViewProjectionMatrix;
-
-        // Update depth-framebuffer on camera movement, or tile reloading
-        let doUpdate = this.terrainFacilitator.depthDirty;
-        doUpdate ||= !mat4.equals(prevMatrix, currMatrix);
-        doUpdate ||= frameRenderContext.terrain.tileManager.anyTilesAfterTime(this.terrainFacilitator.renderTime);
-
-        if (!doUpdate) {
+        if (!terrainGPUResources.updateDepthView(frameRenderContext.projectedCamera.modelViewProjectionMatrix, data.terrainTileIDs)) {
             return;
         }
-
-        mat4.copy(prevMatrix, currMatrix);
-        this.terrainFacilitator.renderTime = now();
-        this.terrainFacilitator.depthDirty = false;
-        this.drawFunctions.terrainDepth(this, frameRenderContext.terrain, frameRenderContext);
+        this.drawFunctions.terrainDepth(this, frameRenderContext);
     }
 
     renderLayer(painter: Painter, tileManager: TileManager, layer: StyleLayer, coords: OverscaledTileID[], frameRenderContext: FrameRenderContext): void {
@@ -502,93 +433,6 @@ export class Painter {
         return textures && textures.length > 0 ? textures.pop() : null;
     }
 
-    acquireRTT(size: number): RTTObject {
-        const gl = this.context.gl;
-        const obj = this._rttObjectRecyclePool.pop();
-        if (obj) {
-            if (obj.size !== size) {
-                obj.texture.update({width: size, height: size, data: null}, {premultiply: false, useMipmap: true});
-                obj.texture.bind(gl.LINEAR, gl.CLAMP_TO_EDGE, gl.LINEAR_MIPMAP_LINEAR);
-                if (this.context.extTextureFilterAnisotropic) {
-                    gl.texParameterf(gl.TEXTURE_2D, this.context.extTextureFilterAnisotropic.TEXTURE_MAX_ANISOTROPY_EXT, this.context.extTextureFilterAnisotropicMax);
-                }
-                obj.size = size;
-            }
-            return obj;
-        }
-        const texture = new Texture(this.context, {width: size, height: size, data: null}, gl.RGBA, {premultiply: false, useMipmap: true});
-        texture.bind(gl.LINEAR, gl.CLAMP_TO_EDGE, gl.LINEAR_MIPMAP_LINEAR);
-        if (this.context.extTextureFilterAnisotropic) {
-            gl.texParameterf(gl.TEXTURE_2D, this.context.extTextureFilterAnisotropic.TEXTURE_MAX_ANISOTROPY_EXT, this.context.extTextureFilterAnisotropicMax);
-        }
-        return {texture, size};
-    }
-
-    /**
-     * Binds the shared RTT FBO with the given RTTObject's texture attached
-     * as color target. Creates / resizes the shared FBO and depth-stencil
-     * renderbuffer lazily.
-     */
-    bindRTT(obj: RTTObject): void {
-        const gl = this.context.gl;
-        const size = obj.size;
-
-        // Lazy-create the shared FBO + depth-stencil renderbuffer
-        if (!this._rttSharedFbo) {
-            const fbo = this.context.createFramebuffer(size, size, true, true);
-            const depthRenderbuffer = this.context.createRenderbuffer(gl.DEPTH_STENCIL, size, size);
-            fbo.depthAttachment.set(depthRenderbuffer);
-            this._rttSharedFbo = {fbo, depthRenderbuffer, size};
-        }
-
-        // Resize the shared depth-stencil renderbuffer if needed
-        if (this._rttSharedFbo.size !== size) {
-            this.context.bindRenderbuffer.set(this._rttSharedFbo.depthRenderbuffer);
-            gl.renderbufferStorage(gl.RENDERBUFFER, gl.DEPTH_STENCIL, size, size);
-            this.context.bindRenderbuffer.set(null);
-            this._rttSharedFbo.fbo.width = size;
-            this._rttSharedFbo.fbo.height = size;
-            this._rttSharedFbo.size = size;
-        }
-
-        // Swap in the target texture and bind
-        this._rttSharedFbo.fbo.colorAttachment.set(obj.texture.texture);
-        this.context.bindFramebuffer.set(this._rttSharedFbo.fbo.framebuffer);
-    }
-
-    releaseRTT(obj: RTTObject): void {
-        obj.fingerprint = undefined;
-        this._rttObjectRecyclePool.push(obj);
-    }
-
-    /**
-     * Destroys the pooled {@link RTTObject}s, the drapes no tile holds. Called at the end of a frame at rest,
-     * when they would otherwise stay resident until the next gesture reuses them.
-     */
-    clearRTTPool(): void {
-        for (const obj of this._rttObjectRecyclePool) {
-            obj.texture.destroy();
-        }
-        this._rttObjectRecyclePool.length = 0;
-    }
-
-    /**
-     * Frees the pooled drapes and the shared render-to-texture FBO. Called when terrain is removed, after its tiles
-     * released their drapes.
-     */
-    destroyRTTResources(): void {
-        this.clearRTTPool();
-        if (!this._rttSharedFbo) return;
-        // Detach so Framebuffer.destroy() doesn't delete the texture/renderbuffer
-        // that we already manage separately.
-        this._rttSharedFbo.fbo.colorAttachment.set(null);
-        this._rttSharedFbo.fbo.depthAttachment.set(null);
-        const gl = this.context.gl;
-        gl.deleteRenderbuffer(this._rttSharedFbo.depthRenderbuffer);
-        gl.deleteFramebuffer(this._rttSharedFbo.fbo.framebuffer);
-        this._rttSharedFbo = null;
-    }
-
     /*
      * Set GL state shared by all layers.
      */
@@ -604,13 +448,10 @@ export class Painter {
             this.debugOverlayCanvas = document.createElement('canvas');
             this.debugOverlayCanvas.width = 512;
             this.debugOverlayCanvas.height = 512;
-            const gl = this.context.gl;
-            this.debugOverlayTexture = new Texture(this.context, this.debugOverlayCanvas, gl.RGBA);
         }
     }
 
     destroy(): void {
-        for (const subscription of this._subscriptions) subscription.unsubscribe();
         if (this._tileTextures) {
             for (const size in this._tileTextures) {
                 const textures = this._tileTextures[size];
@@ -623,15 +464,13 @@ export class Painter {
             this._tileTextures = {};
         }
 
-        this.destroyRTTResources();
+        this.renderToTexture?.destroy();
+        this.renderToTexture = null;
+        this.terrainGPUResources?.destroy();
+        this.terrainGPUResources = null;
 
         this.layerCompositeFbo?.destroy();
         this.layerCompositeFbo = null;
-
-        if (this.layerCompositeBackdrop) {
-            this.context.gl.deleteTexture(this.layerCompositeBackdrop.texture);
-            this.layerCompositeBackdrop = null;
-        }
 
         if (this.tileExtentBuffer) this.tileExtentBuffer.destroy();
         if (this.debugBuffer) this.debugBuffer.destroy();

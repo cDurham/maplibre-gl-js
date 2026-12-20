@@ -7,6 +7,14 @@ beforeEach(() => {
     global.fetch = null;
 });
 
+test('setZoomSnapOffset', () => {
+    const map = createMap({zoom: 5, zoomSnap: 1});
+    map.setZoomSnapOffset(0.25);
+    expect(map.getZoomSnapOffset()).toBe(0.25);
+    map.zoomIn({animate: false});
+    expect(map.getZoom()).toBe(6.25);
+});
+
 test('setMinZoom', () => {
     const map = createMap({zoom: 5});
     map.setMinZoom(3.5);
@@ -109,6 +117,7 @@ test('recalculate zoom is done on the camera update transform', async () => {
         transformCameraUpdate: ({zoom}) => ({zoom: zoom + 0.1})
     });
     await map.once('style.load');
+    map.terrain = createTerrain();
     map.terrain = createTerrain();
     map._camera.terrain = map.terrain;
     const canvas = map.getCanvas();
